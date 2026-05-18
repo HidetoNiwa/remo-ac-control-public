@@ -1,0 +1,7 @@
+.aws-sam/
+.deploy/
+response.json
+__pycache__/
+*.pyc
+.env
+*.log

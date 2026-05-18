@@ -1,0 +1,220 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Transform: AWS::Serverless-2016-10-31
+Description: Nature Remo air conditioner control dashboard with Open-Meteo weather readings.
+
+Parameters:
+  DashboardCustomDomainName:
+    Type: String
+    Default: ''
+    Description: Optional custom domain name for API Gateway. Leave empty to skip custom domain resources.
+  DashboardCertificateArn:
+    Type: String
+    Default: ''
+    Description: Optional ACM certificate ARN in the deploy region. Required only when DashboardCustomDomainName is set.
+  LocationLabel:
+    Type: String
+    Default: Osaka City Hall
+    Description: Display label for the weather location.
+  Latitude:
+    Type: String
+    Default: '34.6937'
+    Description: Latitude for Open-Meteo current weather.
+  Longitude:
+    Type: String
+    Default: '135.5023'
+    Description: Longitude for Open-Meteo current weather.
+  Timezone:
+    Type: String
+    Default: Asia/Tokyo
+    Description: Timezone name for Open-Meteo requests.
+
+Conditions:
+  UseDashboardCustomDomain: !Not [!Equals [!Ref DashboardCustomDomainName, '']]
+
+Globals:
+  Function:
+    Timeout: 45
+    Runtime: python3.12
+    Architectures:
+      - arm64
+
+Resources:
+  NatureCredentialsSecret:
+    Type: AWS::SecretsManager::Secret
+    Properties:
+      Description: Nature Cloud API トークンとエアコン appliance_id（JSON）
+      SecretString: '{"nature_token":"REPLACE_WITH_NATURE_TOKEN","appliance_id":"REPLACE_WITH_APPLIANCE_ID","dashboard_username":"admin","dashboard_password":"REPLACE_WITH_DASHBOARD_PASSWORD"}'
+
+  ControlStateTable:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions:
+        - AttributeName: pk
+          AttributeType: S
+      KeySchema:
+        - AttributeName: pk
+          KeyType: HASH
+      TimeToLiveSpecification:
+        AttributeName: expires_at
+        Enabled: true
+
+  ControlFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      CodeUri: src/
+      Handler: handler.lambda_handler
+      Environment:
+        Variables:
+          STATE_TABLE_NAME: !Ref ControlStateTable
+          SECRET_ARN: !Ref NatureCredentialsSecret
+          LOCATION_LABEL: !Ref LocationLabel
+          LATITUDE: !Ref Latitude
+          LONGITUDE: !Ref Longitude
+          TIMEZONE: !Ref Timezone
+          HOT_ENTER_C: '28'
+          HOT_EXIT_C: '26'
+          COLD_ENTER_C: '15'
+          COLD_EXIT_C: '17'
+          PROFILE_HOT_MODE: cool
+          PROFILE_HOT_TEMP: '26'
+          PROFILE_HOT_AIR_VOLUME: auto
+          PROFILE_MILD_MODE: cool
+          PROFILE_MILD_TEMP: '25'
+          PROFILE_MILD_AIR_VOLUME: auto
+          PROFILE_COLD_MODE: warm
+          PROFILE_COLD_TEMP: '22'
+          PROFILE_COLD_AIR_VOLUME: auto
+          ROOM_TEMP_LOWER_C: '20'
+          ROOM_TEMP_UPPER_C: '28'
+          ROOM_HUMIDITY_LOWER_PERCENT: '40'
+          ROOM_HUMIDITY_UPPER_PERCENT: '60'
+          HISTORY_RETENTION_DAYS: '1095'
+      Policies:
+        - DynamoDBCrudPolicy:
+            TableName: !Ref ControlStateTable
+        - Version: '2012-10-17'
+          Statement:
+            - Effect: Allow
+              Action:
+                - secretsmanager:GetSecretValue
+              Resource: !Ref NatureCredentialsSecret
+      FunctionUrlConfig:
+        AuthType: NONE
+        Cors:
+          AllowHeaders:
+            - Content-Type
+          AllowMethods:
+            - GET
+            - POST
+          AllowOrigins:
+            - '*'
+      Events:
+        EveryTwoMinutes:
+          Type: Schedule
+          Properties:
+            Schedule: rate(2 minutes)
+            Enabled: true
+            Name: !Sub '${AWS::StackName}-ac-control-2min'
+        MorningAirconRestart:
+          Type: Schedule
+          Properties:
+            Schedule: cron(2 0 * * ? *)
+            Enabled: true
+            Name: !Sub '${AWS::StackName}-ac-restart-0902-jst'
+            Input: '{"action":"restart_aircon"}'
+        NoonAirconRestart:
+          Type: Schedule
+          Properties:
+            Schedule: cron(2 3 * * ? *)
+            Enabled: true
+            Name: !Sub '${AWS::StackName}-ac-restart-1202-jst'
+            Input: '{"action":"restart_aircon"}'
+        EveningAirconRestart:
+          Type: Schedule
+          Properties:
+            Schedule: cron(2 9 * * ? *)
+            Enabled: true
+            Name: !Sub '${AWS::StackName}-ac-restart-1802-jst'
+            Input: '{"action":"restart_aircon"}'
+
+  DashboardApi:
+    Type: AWS::ApiGatewayV2::Api
+    Properties:
+      Name: !Sub '${AWS::StackName}-dashboard'
+      ProtocolType: HTTP
+
+  DashboardIntegration:
+    Type: AWS::ApiGatewayV2::Integration
+    Properties:
+      ApiId: !Ref DashboardApi
+      IntegrationType: AWS_PROXY
+      IntegrationUri: !Sub
+        - arn:${AWS::Partition}:apigateway:${AWS::Region}:lambda:path/2015-03-31/functions/${FunctionArn}/invocations
+        - FunctionArn: !GetAtt ControlFunction.Arn
+      PayloadFormatVersion: '2.0'
+
+  DashboardRoute:
+    Type: AWS::ApiGatewayV2::Route
+    Properties:
+      ApiId: !Ref DashboardApi
+      RouteKey: $default
+      Target: !Sub 'integrations/${DashboardIntegration}'
+
+  DashboardStage:
+    Type: AWS::ApiGatewayV2::Stage
+    Properties:
+      ApiId: !Ref DashboardApi
+      StageName: $default
+      AutoDeploy: true
+
+  DashboardApiInvokePermission:
+    Type: AWS::Lambda::Permission
+    Properties:
+      Action: lambda:InvokeFunction
+      FunctionName: !Ref ControlFunction
+      Principal: apigateway.amazonaws.com
+      SourceArn: !Sub 'arn:${AWS::Partition}:execute-api:${AWS::Region}:${AWS::AccountId}:${DashboardApi}/*/*'
+
+  DashboardDomainName:
+    Type: AWS::ApiGatewayV2::DomainName
+    Condition: UseDashboardCustomDomain
+    Properties:
+      DomainName: !Ref DashboardCustomDomainName
+      DomainNameConfigurations:
+        - CertificateArn: !Ref DashboardCertificateArn
+          EndpointType: REGIONAL
+          SecurityPolicy: TLS_1_2
+
+  DashboardApiMapping:
+    Type: AWS::ApiGatewayV2::ApiMapping
+    Condition: UseDashboardCustomDomain
+    Properties:
+      ApiId: !Ref DashboardApi
+      DomainName: !Ref DashboardDomainName
+      Stage: !Ref DashboardStage
+
+Outputs:
+  StatusFunctionUrl:
+    Description: 室内温湿度グラフのWebページ。個人利用でも URL は第三者に知られないようにしてください。
+    Value: !GetAtt ControlFunctionUrl.FunctionUrl
+  DashboardApiEndpoint:
+    Description: API Gateway の標準エンドポイント
+    Value: !Sub 'https://${DashboardApi}.execute-api.${AWS::Region}.amazonaws.com/'
+  CustomDomainName:
+    Condition: UseDashboardCustomDomain
+    Description: 表示用カスタムドメイン
+    Value: !Ref DashboardCustomDomainName
+  CustomDomainDnsTarget:
+    Condition: UseDashboardCustomDomain
+    Description: 外部DNSでカスタムドメインの CNAME 値に設定するターゲット
+    Value: !GetAtt DashboardDomainName.RegionalDomainName
+  CustomDomainHostedZoneId:
+    Condition: UseDashboardCustomDomain
+    Description: ALIAS を使うDNSの場合の Hosted Zone ID
+    Value: !GetAtt DashboardDomainName.RegionalHostedZoneId
+  NatureSecretArn:
+    Description: Secrets Manager の ARN（コンソールまたは CLI でキーを編集）
+    Value: !Ref NatureCredentialsSecret
+  DynamoTableName:
+    Value: !Ref ControlStateTable
